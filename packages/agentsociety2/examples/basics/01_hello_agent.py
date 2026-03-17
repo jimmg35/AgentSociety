@@ -4,12 +4,44 @@ Basic Agent Example: Hello Agent
 This example shows how to run a simple agent simulation using AgentSociety.
 """
 
-import asyncio
-from datetime import datetime
-from agentsociety2 import PersonAgent
-from agentsociety2.env import CodeGenRouter
-from agentsociety2.contrib.env import SimpleSocialSpace
 from agentsociety2.society import AgentSociety
+from agentsociety2.contrib.env import SimpleSocialSpace
+from agentsociety2.env import CodeGenRouter
+from agentsociety2 import PersonAgent
+import asyncio
+import os
+import warnings
+from datetime import datetime
+
+os.environ.setdefault("PYTHONWARNINGS", "ignore")
+
+try:
+    from pydantic.warnings import PydanticDeprecatedSince20
+except Exception:  # pragma: no cover - defensive fallback for older pydantic
+    PydanticDeprecatedSince20 = DeprecationWarning
+
+warnings.simplefilter("ignore")
+warnings.filterwarnings("ignore", category=PydanticDeprecatedSince20)
+warnings.filterwarnings(
+    "ignore",
+    message=".*json_encoders.*deprecated.*",
+    category=DeprecationWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=".*Support for class-based `config` is deprecated.*",
+    category=DeprecationWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=".*Pydantic serializer warnings.*",
+    category=UserWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=".*enable_cleanup_closed ignored.*",
+    category=DeprecationWarning,
+)
 
 
 async def main():
@@ -48,8 +80,8 @@ async def main():
     # Ask questions through the society
     questions = [
         "What's the name of all agents?",
-        "Tell me about Alice's personality and interests.",
-        "What agents exist in this simulation?",
+        # "Tell me about Alice's personality and interests.",
+        # "What agents exist in this simulation?",
     ]
 
     for question in questions:

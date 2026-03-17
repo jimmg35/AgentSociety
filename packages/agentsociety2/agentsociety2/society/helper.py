@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Sequence
 
@@ -9,7 +10,7 @@ from litellm import AllMessageValues
 from pydantic import BaseModel
 
 from agentsociety2.agent import AgentBase
-from agentsociety2.config import get_llm_router_and_model
+from agentsociety2.config import extract_json, get_llm_router_and_model
 from agentsociety2.env import RouterBase
 from agentsociety2.logger import get_logger
 
@@ -21,6 +22,23 @@ def _to_json_string(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False)
     except Exception:
         return json.dumps({"value": str(value)}, ensure_ascii=False)
+
+
+def _parse_json_response(text: str) -> Any:
+    """
+    Parse JSON from model output, tolerating fenced code blocks and extra prose.
+    """
+    if not text or not str(text).strip():
+        raise json.JSONDecodeError("Empty response", text or "", 0)
+    json_text = extract_json(text) or text
+    json_text = json_text.strip()
+    if not json_text:
+        raise json.JSONDecodeError("No JSON content found", text, 0)
+    if json_text[0] not in "{[":
+        raise json.JSONDecodeError(
+            "Response does not start with a JSON object or array", json_text, 0
+        )
+    return json.loads(json_text)
 
 
 class PlanStep(BaseModel):
@@ -66,6 +84,94 @@ class AgentSocietyHelper:
         self._current_readonly: bool = True
         self._register_tools()
 
+    def _all_agent_ids(self) -> List[int]:
+        return [int(a.id) for a in self._agents]
+
+    def _get_result_path(self, result: Any, path: str) -> Any:
+        current = result
+        for part in path.split("."):
+            if isinstance(current, dict):
+                if part in current:
+                    current = current[part]
+                    continue
+                raise KeyError(path)
+            if isinstance(current, list):
+                if not part.isdigit():
+                    raise KeyError(path)
+                idx = int(part)
+                if idx < 0 or idx >= len(current):
+                    raise KeyError(path)
+                current = current[idx]
+                continue
+            raise KeyError(path)
+        return current
+
+    def _find_last_successful_value(
+        self, history: List[Dict[str, Any]], path: str
+    ) -> Any:
+        for entry in reversed(history):
+            if not entry.get("success"):
+                continue
+            try:
+                return self._get_result_path(entry.get("result"), path)
+            except KeyError:
+                continue
+        raise KeyError(path)
+
+    def _resolve_reference_string(
+        self, value: str, history: List[Dict[str, Any]]
+    ) -> Any:
+        text = value.strip()
+
+        if text == "placeholder_agent_ids":
+            try:
+                return self._find_last_successful_value(history, "agent_ids")
+            except KeyError:
+                return self._all_agent_ids()
+
+        step_match = re.fullmatch(r"\$step_(\d+)\.([A-Za-z0-9_.-]+)", text)
+        if step_match:
+            step_number = int(step_match.group(1))
+            step_idx = 0 if step_number == 0 else step_number - 1
+            path = step_match.group(2)
+            if step_idx < 0 or step_idx >= len(history):
+                raise ValueError(f"Step reference out of range: {text}")
+            entry = history[step_idx]
+            if not entry.get("success"):
+                raise ValueError(f"Referenced step did not succeed: {text}")
+            try:
+                return self._get_result_path(entry.get("result"), path)
+            except KeyError as exc:
+                if path == "agent_ids":
+                    return self._all_agent_ids()
+                raise ValueError(f"Unable to resolve step reference: {text}") from exc
+
+        last_match = re.fullmatch(r"\$last\.([A-Za-z0-9_.-]+)", text)
+        if last_match:
+            path = last_match.group(1)
+            try:
+                return self._find_last_successful_value(history, path)
+            except KeyError as exc:
+                if path == "agent_ids":
+                    return self._all_agent_ids()
+                raise ValueError(f"Unable to resolve history reference: {text}") from exc
+
+        return value
+
+    def _resolve_step_args(
+        self, value: Any, history: List[Dict[str, Any]]
+    ) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: self._resolve_step_args(subvalue, history)
+                for key, subvalue in value.items()
+            }
+        if isinstance(value, list):
+            return [self._resolve_step_args(item, history) for item in value]
+        if isinstance(value, str):
+            return self._resolve_reference_string(value, history)
+        return value
+
     # ---- public API ----
     async def ask(self, question: str) -> str:
         return await self._run(question, readonly=True)
@@ -97,9 +203,10 @@ class AgentSocietyHelper:
         # Phase 2: Execution with dynamic replanning
         replan_count = 0
         execution_history: List[Dict[str, Any]] = []
+        plan_cursor = 0
 
         while plan and replan_count <= self._max_replans:
-            step_index = len(execution_history)
+            step_index = plan_cursor
             if step_index >= len(plan):
                 # All steps completed
                 break
@@ -109,7 +216,8 @@ class AgentSocietyHelper:
                 break
 
             current_step = plan[step_index]
-            print(f"[Step {step_index + 1}/{len(plan)}] {current_step.description}")
+            print(
+                f"[Step {step_index + 1}/{len(plan)}] {current_step.description}")
 
             # Execute step
             try:
@@ -121,6 +229,7 @@ class AgentSocietyHelper:
                         "success": True,
                     }
                 )
+                plan_cursor += 1
                 print(f"  ✓ Result: {_to_json_string(result)}\n")
 
             except Exception as e:
@@ -132,6 +241,7 @@ class AgentSocietyHelper:
                         "success": False,
                     }
                 )
+                plan_cursor += 1
                 print(f"  ✗ Error: {str(e)}\n")
 
                 # Check if replanning is needed
@@ -144,6 +254,7 @@ class AgentSocietyHelper:
                     )
                     if new_plan:
                         plan = new_plan
+                        plan_cursor = 0
                         replan_count += 1
                         print(f"  Updated Plan ({len(plan)} steps):")
                         for i, step in enumerate(plan, 1):
@@ -191,6 +302,7 @@ class AgentSocietyHelper:
                     messages=messages,
                     stream=False,
                 )
+
                 response = resp.choices[0].message.content  # type: ignore
 
                 if not response:
@@ -205,7 +317,7 @@ class AgentSocietyHelper:
                     return "Planning failed: Empty model response"
 
                 # Parse the plan
-                plan_data = json.loads(response)
+                plan_data = _parse_json_response(response)
 
                 # Check if this is a direct answer (no planning needed)
                 if plan_data.get("direct_answer"):
@@ -226,7 +338,8 @@ class AgentSocietyHelper:
 
                 # Validate each step with Pydantic
                 try:
-                    steps = [PlanStep.model_validate(step) for step in raw_steps]
+                    steps = [PlanStep.model_validate(
+                        step) for step in raw_steps]
                     return steps
                 except Exception as validation_error:
                     if retry < self._max_llm_call_retry - 1:
@@ -246,7 +359,8 @@ class AgentSocietyHelper:
                 if retry < self._max_llm_call_retry - 1:
                     error_history.append(
                         {
-                            "response": resp.choices[0].message.content if "resp" in locals() else "No response",  # type: ignore
+                            # type: ignore
+                            "response": resp.choices[0].message.content if "resp" in locals() else "No response",
                             "error": f"Invalid JSON format: {str(e)}",
                         }
                     )
@@ -257,7 +371,8 @@ class AgentSocietyHelper:
                 if retry < self._max_llm_call_retry - 1:
                     error_history.append(
                         {
-                            "response": resp.choices[0].message.content if "resp" in locals() else "No response",  # type: ignore
+                            # type: ignore
+                            "response": resp.choices[0].message.content if "resp" in locals() else "No response",
                             "error": str(e),
                         }
                     )
@@ -271,7 +386,12 @@ class AgentSocietyHelper:
     ) -> Dict[str, Any]:
         """Execute a single step from the plan."""
         tool_name = step.tool
-        args = step.args
+        args = self._resolve_step_args(step.args, history)
+
+        if tool_name == "ask_agents":
+            agent_ids = args.get("agent_ids")
+            if not isinstance(agent_ids, list):
+                args["agent_ids"] = self._all_agent_ids()
 
         if tool_name not in self._tools:
             raise ValueError(f"Unknown tool: {tool_name}")
@@ -330,7 +450,7 @@ class AgentSocietyHelper:
                         continue
                     return None
 
-                plan_data = json.loads(response)
+                plan_data = _parse_json_response(response)
                 raw_steps = plan_data.get("steps", [])
 
                 if not raw_steps:
@@ -346,7 +466,8 @@ class AgentSocietyHelper:
 
                 # Validate steps with PlanStep
                 try:
-                    steps = [PlanStep.model_validate(step) for step in raw_steps]
+                    steps = [PlanStep.model_validate(
+                        step) for step in raw_steps]
                     return steps
                 except Exception as validation_error:
                     if retry < self._max_llm_call_retry - 1:
@@ -375,7 +496,8 @@ class AgentSocietyHelper:
                     continue
                 return None
             except Exception as e:
-                get_logger().error(f"Replanning attempt {retry + 1} failed: {e}")
+                get_logger().error(
+                    f"Replanning attempt {retry + 1} failed: {e}")
                 if retry < self._max_llm_call_retry - 1:
                     error_history.append(
                         {
@@ -443,7 +565,7 @@ class AgentSocietyHelper:
 
                 # Parse final answer
                 try:
-                    answer_data = json.loads(final_answer)
+                    answer_data = _parse_json_response(final_answer)
                     if "answer" not in answer_data:
                         if retry < self._max_llm_call_retry - 1:
                             error_history.append(
@@ -525,6 +647,7 @@ You are a planning assistant for AgentSocietyHelper. Your goal is to create a st
 4. **Minimize steps** - be efficient and avoid redundant operations
 5. **Consider dependencies** - ensure each step has the information it needs from previous steps
 6. **Handle edge cases** - plan for potential failures or missing information
+7. **Reference previous results explicitly** - when a later step needs data from an earlier step, use `$step_N.field` or `$last.field`
 
 ## Response Format
 Respond with a JSON object in one of two formats:
@@ -557,8 +680,14 @@ Respond with a JSON object in one of two formats:
 - Use `direct_answer: true` ONLY for trivial questions that require no tool calls
 - For most tasks, create a proper plan with specific tool calls
 - Ensure all required parameters for each tool are included in args
+- If a later step needs a value produced by an earlier step, reference it with `$step_N.field` or `$last.field`
+- Never invent free-form placeholders like `"placeholder_agent_ids"`
 - Keep step descriptions clear and actionable
 - The plan should be complete and executable without human intervention
+- Output ONLY raw JSON
+- Do NOT wrap the JSON in markdown code fences
+- Do NOT add any explanation before or after the JSON
+- Your first character must be `{{` and your last character must be `}}`
 
 Now, create a plan for the given task. Your JSON response:"""
 
@@ -581,9 +710,11 @@ Now, create a plan for the given task. Your JSON response:"""
                 tool_name = step.tool
             else:
                 step_desc = (
-                    step.get("description", "N/A") if isinstance(step, dict) else "N/A"
+                    step.get("description", "N/A") if isinstance(step,
+                                                                 dict) else "N/A"
                 )
-                tool_name = step.get("tool", "N/A") if isinstance(step, dict) else "N/A"
+                tool_name = step.get(
+                    "tool", "N/A") if isinstance(step, dict) else "N/A"
 
             history_text.append(
                 f"Step {i}:\n"
@@ -634,6 +765,7 @@ Based on the execution history (including any failures), create an updated plan 
 5. **Build on success** - Use data from successful steps' results when available
 6. **Complete the task** - Ensure the original goal is still achievable
 7. **Be pragmatic** - If the task is impossible, plan to gather relevant information instead
+8. **Reference prior outputs explicitly** - use `$step_N.field` or `$last.field` when you need data from successful steps
 
 ## Response Format
 Respond with a JSON object containing the updated plan:
@@ -651,6 +783,13 @@ Respond with a JSON object containing the updated plan:
   ]
 }}
 ```
+
+- Output ONLY raw JSON
+- Do NOT wrap the JSON in markdown code fences
+- Do NOT add any explanation before or after the JSON
+- If a step needs data from successful history, reference it with `$step_N.field` or `$last.field`
+- Never invent free-form placeholders like `"placeholder_agent_ids"`
+- Your first character must be `{{` and your last character must be `}}`
 
 Create an updated plan. Your JSON response:"""
 
@@ -672,9 +811,11 @@ Create an updated plan. Your JSON response:"""
                 tool_name = step.tool
             else:
                 step_desc = (
-                    step.get("description", "N/A") if isinstance(step, dict) else "N/A"
+                    step.get("description", "N/A") if isinstance(step,
+                                                                 dict) else "N/A"
                 )
-                tool_name = step.get("tool", "N/A") if isinstance(step, dict) else "N/A"
+                tool_name = step.get(
+                    "tool", "N/A") if isinstance(step, dict) else "N/A"
 
             history_text.append(
                 f"Step {i}: {step_desc}\n"
@@ -712,6 +853,11 @@ Respond with a JSON object:
 }}
 ```
 
+- Output ONLY raw JSON
+- Do NOT wrap the JSON in markdown code fences
+- Do NOT add any explanation before or after the JSON
+- Your first character must be `{{` and your last character must be `}}`
+
 Generate the final answer. Your JSON response:"""
 
     # ---- tool registration ----
@@ -727,6 +873,19 @@ Generate the final answer. Your JSON response:"""
                     },
                 },
                 fn=self._tool_get_current_time,
+            ),
+            "list_agent_ids": _ToolDef(
+                schema={
+                    "type": "function",
+                    "function": {
+                        "name": "list_agent_ids",
+                        "description": (
+                            "Return the exact IDs of all agents currently managed by the society."
+                        ),
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                fn=self._tool_list_agent_ids,
             ),
             "filter_agents_by_profile": _ToolDef(
                 schema={
@@ -793,6 +952,9 @@ Generate the final answer. Your JSON response:"""
 
     async def _tool_get_current_time(self) -> Dict[str, Any]:
         return {"current_time": self._env_router.t.isoformat()}
+
+    async def _tool_list_agent_ids(self) -> Dict[str, Any]:
+        return {"agent_ids": self._all_agent_ids()}
 
     # removed agent direct-inspection helpers to respect agent-only interfaces
 
